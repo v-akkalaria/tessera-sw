@@ -28,6 +28,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ddi_sock_server as _;
+use openssl::cipher_ctx::CipherCtx;
+use openssl::cipher_ctx::CipherCtxFlags;
 use openssl::ec::EcGroup;
 use openssl::ec::EcKey;
 use openssl::encrypt::Encrypter;
@@ -35,6 +37,7 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::pkey::Private;
+use openssl::pkey::Public;
 use openssl::rsa::Padding;
 use openssl::rsa::Rsa;
 use openssl::sign::RsaPssSaltlen;
@@ -446,6 +449,134 @@ fn keygen_ec_key_via_engine_capi() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The DER SubjectPublicKeyInfo of `pkey`.
+#[allow(unsafe_code)]
+fn pub_der(pkey: *mut ffi::EVP_PKEY) -> Vec<u8> {
+    // SAFETY: two-pass i2d on a live key: the size query, then the encoding
+    // into a buffer of that size.
+    unsafe {
+        let len = ffi::i2d_PUBKEY(pkey, std::ptr::null_mut());
+        assert!(len > 0, "i2d_PUBKEY size");
+        let mut der = vec![0u8; usize::try_from(len).unwrap()];
+        let mut p = der.as_mut_ptr();
+        assert_eq!(ffi::i2d_PUBKEY(pkey, &mut p), len, "i2d_PUBKEY");
+        der
+    }
+}
+
+/// Wrap `pkcs8` for `tsra.wrapped_key` the way an external party does with
+/// OpenSSL 1.1.1 against the exported unwrapping key `unwrap_pub`: RSA-OAEP
+/// (SHA-256, MGF1 SHA-256, no label) of a random 32-byte KEK, followed by the
+/// AES-256 key wrap with padding (RFC 5649) of the key under that KEK.
+fn external_rsa_aes_wrap(unwrap_pub: &PKey<Public>, pkcs8: &[u8]) -> Vec<u8> {
+    let mut kek = [0u8; 32];
+    openssl::rand::rand_bytes(&mut kek).unwrap();
+    let mut rsa = Encrypter::new(unwrap_pub).unwrap();
+    rsa.set_rsa_padding(Padding::PKCS1_OAEP).unwrap();
+    rsa.set_rsa_oaep_md(MessageDigest::sha256()).unwrap();
+    rsa.set_rsa_mgf1_md(MessageDigest::sha256()).unwrap();
+    let mut wrapped = vec![0u8; rsa.encrypt_len(&kek).unwrap()];
+    let len = rsa.encrypt(&kek, &mut wrapped).unwrap();
+    wrapped.truncate(len);
+
+    // `openssl enc` refuses wrap ciphers in 1.1.1; EVP needs WRAP_ALLOW.
+    let mut kwp = CipherCtx::new().unwrap();
+    kwp.set_flags(CipherCtxFlags::FLAG_WRAP_ALLOW);
+    kwp.encrypt_init(
+        Some(openssl::cipher::Cipher::aes_256_wrap_pad()),
+        Some(&kek),
+        None,
+    )
+    .unwrap();
+    kwp.cipher_update_vec(pkcs8, &mut wrapped).unwrap();
+    kwp.cipher_final_vec(&mut wrapped).unwrap();
+    wrapped
+}
+
+/// EC import over the real C ABI from both sources: a software P-384 key as
+/// `tsra.input_key`, and as `tsra.wrapped_key` wrapped with plain OpenSSL
+/// against the unwrapping key the engine exports. Each import carries the
+/// software key's public key, signs verifiably under it, and writes a masked
+/// blob that loads through `ENGINE_load_private_key`.
+#[test]
+#[serial]
+#[allow(unsafe_code)]
+fn import_ec_key_via_engine_capi() {
+    let engine_so = std::env::var("ENGINE_SO").expect("ENGINE_SO must point to the engine .so");
+    let dir = setup_keymat();
+    let e = open_dynamic_engine(&engine_so);
+
+    let group = EcGroup::from_curve_name(Nid::SECP384R1).unwrap();
+    let sw = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let sw_pub = sw.public_key_to_der().unwrap();
+    let pkcs8 = sw.private_key_to_pkcs8().unwrap();
+    let input = dir.join("ec_import_input.der");
+    write_secret(&input, &pkcs8);
+
+    let unwrap_key = capi_keygen(
+        e,
+        ffi::EVP_PKEY_RSA as std::ffi::c_int,
+        &[
+            ("rsa_keygen_bits", "2048"),
+            ("tsra.key_usage", "keyWrapping"),
+        ],
+    );
+    let unwrap_pub = PKey::public_key_from_der(&pub_der(unwrap_key)).unwrap();
+    // SAFETY: unwrap_key is the owning EVP_PKEY from capi_keygen.
+    unsafe { ffi::EVP_PKEY_free(unwrap_key) };
+    let wrapped = dir.join("ec_import_wrapped.bin");
+    write_secret(&wrapped, &external_rsa_aes_wrap(&unwrap_pub, &pkcs8));
+
+    let blob = dir.join("ec_import_masked.bin");
+    for (option, source) in [("tsra.input_key", &input), ("tsra.wrapped_key", &wrapped)] {
+        let _ = std::fs::remove_file(&blob);
+        let imported = capi_keygen(
+            e,
+            ffi::EVP_PKEY_EC as std::ffi::c_int,
+            &[
+                ("ec_paramgen_curve", "P-384"),
+                (option, source.to_str().unwrap()),
+                ("tsra.masked_key", blob.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(pub_der(imported), sw_pub, "{option}: imported public key");
+
+        let msg = b"engine ecdsa signing with a capi-imported key";
+        let sig = evp_digest_sign_sha384(imported, msg);
+        let mut verifier = Verifier::new(MessageDigest::sha384(), &sw).unwrap();
+        verifier.update(msg).unwrap();
+        assert!(
+            verifier.verify(&sig).unwrap(),
+            "{option}: the signature must verify under the software key"
+        );
+
+        let uri = CString::new(format!("tsra://{};type=ec", blob.display())).unwrap();
+        // SAFETY: e is a live, initialised engine handle; uri is NUL-terminated.
+        let loaded = unsafe {
+            ffi::ENGINE_load_private_key(
+                e,
+                uri.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!loaded.is_null(), "{option}: the masked blob must load");
+        assert_eq!(pub_der(loaded), sw_pub, "{option}: loaded public key");
+        // SAFETY: both are owning EVP_PKEYs (keygen, ENGINE_load_private_key).
+        unsafe {
+            ffi::EVP_PKEY_free(imported);
+            ffi::EVP_PKEY_free(loaded);
+        }
+    }
+
+    // SAFETY: e is ours.
+    unsafe {
+        ffi::ENGINE_finish(e);
+        ffi::ENGINE_free(e);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ECDH through the real C ABI for one curve: generate a keyAgreement key on
 /// `e`, then derive against a software peer through contexts created WITHOUT
 /// an engine handle — the ameth-bound key must resolve the engine on its own
@@ -616,6 +747,161 @@ fn capi_ecdh_ikm(e: *mut ffi::ENGINE, dir: &std::path::Path, tag: &str) -> PathB
         ffi::EVP_PKEY_free(pkey);
     }
     ikm
+}
+
+/// Derive an HMAC key with HKDF (`md`, `bits`) from the masked secret `ikm`
+/// on engine `e`, writing its masked blob to `out`.
+#[allow(unsafe_code)]
+fn capi_hkdf_hmac_key(
+    e: *mut ffi::ENGINE,
+    ikm: &std::path::Path,
+    md: &str,
+    bits: &str,
+    out: &std::path::Path,
+) {
+    let cstr = |s: &str| CString::new(s).unwrap();
+    // SAFETY: standard NID_hkdf derive sequence; all return codes checked and
+    // the ctx freed.
+    unsafe {
+        let ctx = ffi::EVP_PKEY_CTX_new_id(ffi::NID_hkdf as std::ffi::c_int, e);
+        assert!(!ctx.is_null(), "EVP_PKEY_CTX_new_id(NID_hkdf, engine)");
+        assert_eq!(ffi::EVP_PKEY_derive_init(ctx), 1);
+        for (k, v) in [
+            ("md", md),
+            ("tsra.ikm_file", ikm.to_str().unwrap()),
+            ("derived_key_type", "hmac"),
+            ("derived_key_bits", bits),
+            ("output_file", out.to_str().unwrap()),
+        ] {
+            let key = cstr(k);
+            let value = cstr(v);
+            assert_eq!(
+                ffi::EVP_PKEY_CTX_ctrl_str(ctx, key.as_ptr(), value.as_ptr()),
+                1,
+                "HKDF option {k}"
+            );
+        }
+        let mut n = FILE_OUTPUT_SIZE_HINT;
+        let mut hint = vec![0u8; n];
+        assert_eq!(
+            ffi::EVP_PKEY_derive(ctx, hint.as_mut_ptr(), &mut n),
+            1,
+            "HKDF derive"
+        );
+        ffi::EVP_PKEY_CTX_free(ctx);
+    }
+    assert!(out.is_file(), "HMAC key blob not written");
+}
+
+/// MAC `chunks` (one update each) with `pkey` and `md` through
+/// `EVP_DigestSign*` on a NULL-engine context; `None` if any step fails.
+#[allow(unsafe_code)]
+fn capi_hmac(
+    pkey: *mut ffi::EVP_PKEY,
+    md: *const ffi::EVP_MD,
+    chunks: &[&[u8]],
+) -> Option<Vec<u8>> {
+    // SAFETY: the EVP_DigestSign sequence on a live key; ctx freed on every
+    // path.
+    unsafe {
+        let ctx = ffi::EVP_MD_CTX_new();
+        assert!(!ctx.is_null());
+        let mac = (|| {
+            if ffi::EVP_DigestSignInit(ctx, std::ptr::null_mut(), md, std::ptr::null_mut(), pkey)
+                != OSSL_OK
+            {
+                return None;
+            }
+            for chunk in chunks {
+                if ffi::EVP_DigestUpdate(ctx, chunk.as_ptr().cast(), chunk.len()) != OSSL_OK {
+                    return None;
+                }
+            }
+            let mut len = 0usize;
+            if ffi::EVP_DigestSignFinal(ctx, std::ptr::null_mut(), &mut len) != OSSL_OK {
+                return None;
+            }
+            let mut mac = vec![0u8; len];
+            if ffi::EVP_DigestSignFinal(ctx, mac.as_mut_ptr(), &mut len) != OSSL_OK {
+                return None;
+            }
+            mac.truncate(len);
+            Some(mac)
+        })();
+        ffi::EVP_MD_CTX_free(ctx);
+        mac
+    }
+}
+
+/// HMAC over the real C ABI: an HKDF-derived HMAC-SHA256 key loaded through
+/// `ENGINE_load_private_key` MACs through `EVP_DigestSign*`. The MAC repeats
+/// for the same message (also in pieces) and differs for another; SHA-384 and
+/// a 1025-byte message are refused; a software HMAC key computes the RFC 4231
+/// vector with the engine loaded.
+#[test]
+#[serial]
+#[allow(unsafe_code)]
+fn hmac_via_engine_capi() {
+    let engine_so = std::env::var("ENGINE_SO").expect("ENGINE_SO must point to the engine .so");
+    let dir = setup_keymat();
+    let e = open_dynamic_engine(&engine_so);
+    let ikm = capi_ecdh_ikm(e, &dir, "hmac");
+    let blob = dir.join("hmac_key.bin");
+    capi_hkdf_hmac_key(e, &ikm, "SHA256", "256", &blob);
+
+    let uri = CString::new(format!("tsra://{};type=hmac", blob.display())).unwrap();
+    // SAFETY: e is a live, initialized engine; uri is NUL-terminated; the
+    // digest accessors return process-lifetime constants; every key is freed.
+    unsafe {
+        let key = ffi::ENGINE_load_private_key(
+            e,
+            uri.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!key.is_null(), "ENGINE_load_private_key(type=hmac)");
+        let sha256 = ffi::EVP_sha256();
+        let msg = b"engine hmac over the capi path";
+        let mac = capi_hmac(key, sha256, &[msg]).expect("HMAC");
+        assert_eq!(mac.len(), 32, "HMAC-SHA256 length");
+        assert_eq!(capi_hmac(key, sha256, &[msg]), Some(mac.clone()), "repeat");
+        assert_eq!(
+            capi_hmac(key, sha256, &[&msg[..7], &msg[7..]]),
+            Some(mac.clone()),
+            "pieces"
+        );
+        assert_ne!(
+            capi_hmac(key, sha256, &[b"another message"]),
+            Some(mac),
+            "another message"
+        );
+        assert_eq!(capi_hmac(key, ffi::EVP_sha384(), &[msg]), None, "SHA-384");
+        assert_eq!(capi_hmac(key, sha256, &[&[0u8; 1025]]), None, "1025 bytes");
+        ffi::EVP_PKEY_free(key);
+
+        let sw_key = b"Jefe";
+        let sw = ffi::EVP_PKEY_new_raw_private_key(
+            ffi::EVP_PKEY_HMAC as std::ffi::c_int,
+            std::ptr::null_mut(),
+            sw_key.as_ptr(),
+            sw_key.len(),
+        );
+        assert!(!sw.is_null(), "software HMAC key");
+        let rfc4231_case2: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(
+            capi_hmac(sw, sha256, &[b"what do ya want for nothing?"]),
+            Some(rfc4231_case2.to_vec()),
+            "software HMAC (RFC 4231 test case 2)"
+        );
+        ffi::EVP_PKEY_free(sw);
+        ffi::ENGINE_finish(e);
+        ffi::ENGINE_free(e);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Chained ECDH → HKDF through the C ABI: derive a masked shared secret,

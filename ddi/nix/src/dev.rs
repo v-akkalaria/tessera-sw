@@ -167,6 +167,24 @@ pub struct TsraIoctlHeader {
     rsvd: u32,
 }
 
+/// Application-chosen tag stamped on every IOCTL request, surfaced back by
+/// the driver in diagnostics.
+const APP_CMD_ID: u32 = 0xCD1D_DEAD;
+
+/// SQE opcode that routes the command through the firmware's TBOR
+/// dispatcher (see `fw/core/lib/src/op.rs::OP_TBOR`).
+const OP_TBOR: u16 = 2;
+
+/// Secure IOCTL capability probe; does not submit a device command.
+const TSRA_TBOR_TRANSPORT_OP_PROBE: u32 = 0;
+/// TBOR request/response encrypted under the session transport keys.
+const TSRA_TBOR_TRANSPORT_OP_SECURE: u32 = 1;
+/// Tear down the session named by the transport request.
+const TSRA_TBOR_TRANSPORT_OP_FLUSH_SESSION: u32 = 2;
+
+/// Timeout (in milliseconds) applied to all driver IOCTLs.
+const TSRA_IOCTL_TIMEOUT_MS: u32 = 100;
+
 #[repr(u16)]
 pub enum TsraCpCmdSet {
     Generic = 0,
@@ -201,7 +219,11 @@ struct SessionControlFlags {
 #[repr(C)]
 pub struct TsraCpGenericIoctlIndata {
     context: u64,
-    rsvd1: u16,
+    /// SQE opcode. Driver UAPI field `opc` (`tsra_cp_generic_ioctl_indata::opc`
+    /// in `tsra_hsm_dev_ioctl.h`) — not actually reserved, despite the
+    /// `ddi/win` equivalent field being named `opc` while this one was
+    /// historically mis-transcribed as `rsvd1`.
+    opc: u16,
     command_set: TsraCpCmdSet,
     rsvd2: u8,
     src_length: u32,
@@ -218,7 +240,7 @@ impl Default for TsraCpGenericIoctlIndata {
     fn default() -> Self {
         Self {
             context: 0,
-            rsvd1: 0,
+            opc: 0,
             command_set: TsraCpCmdSet::Generic,
             rsvd2: 0,
             src_length: 0,
@@ -289,10 +311,19 @@ struct TborTransport {
 #[repr(C)]
 struct TborSecureCmd {
     generic: TsraCpGenericCmd,
+    data_xfer: DataXferBuffers,
     transport: TborTransport,
 }
 
-ioctl_readwrite!(tsra_tbor_secure_ioctl, b'B', 0x08, TborSecureCmd);
+/// IOCTL sequence for `TSRA_CTRL_PATH_ENCRYPT_DECRYPT` (sealed TBOR transport).
+const TSRA_HSM_IOC_SEQ_TBOR_SECURE: u8 = 0x08;
+
+ioctl_readwrite!(
+    tsra_ctrl_path_encrypt_decrypt_ioctl,
+    TSRA_HSM_IOC_MAGIC,
+    TSRA_HSM_IOC_SEQ_TBOR_SECURE,
+    TborSecureCmd
+);
 
 #[cfg(test)]
 #[path = "secure_tests.rs"]
@@ -376,20 +407,6 @@ struct TsraCpDataXferCmd {
     generic_cmd: TsraCpGenericCmd,
     data_xfer: DataXferBuffers,
 }
-
-#[repr(C)]
-#[derive(Default)]
-struct TborSecureDataXferCmd {
-    data_xfer_cmd: TsraCpDataXferCmd,
-    transport: TborTransport,
-}
-
-ioctl_readwrite!(
-    tsra_tbor_secure_data_xfer_ioctl,
-    b'B',
-    0x09,
-    TborSecureDataXferCmd
-);
 
 /// IOCTL sequence for `TSRA_CTRL_PATH_DATA_XFER`.
 const TSRA_HSM_IOC_SEQ_DATA_XFER: u8 = 0x07;
@@ -810,8 +827,13 @@ impl DdiNixDev {
     /// Older drivers return an unsupported-IOCTL error (ENOTTY/EBADRQC);
     /// callers must not start a handshake they cannot finish or flush.
     pub fn check_secure_transport(&self) -> DdiResult<()> {
-        self.exec_secure_ioctl(0, 0, &[], DdiTransportSeal::default())
-            .map(|_| ())
+        self.exec_secure_ioctl(
+            TSRA_TBOR_TRANSPORT_OP_PROBE,
+            0,
+            &[],
+            DdiTransportSeal::default(),
+        )
+        .map(|_| ())
     }
 
     /// Wrap an existing open file description without reopening the device.
@@ -923,9 +945,9 @@ impl DdiNixDev {
         payload: &[u8],
         seal: DdiTransportSeal,
     ) -> DdiResult<(Vec<u8>, DdiTransportSeal)> {
-        self.exec_secure_ioctl_with(op, session_id, payload, seal, |cmd| {
+        self.exec_secure_ioctl_with(op, session_id, payload, seal, &[], |cmd| {
             // SAFETY: cmd and its buffers remain valid until the synchronous IOCTL completes.
-            unsafe { tsra_tbor_secure_ioctl(self.file.read().as_raw_fd(), cmd) }
+            unsafe { tsra_ctrl_path_encrypt_decrypt_ioctl(self.file.read().as_raw_fd(), cmd) }
         })
     }
 
@@ -935,20 +957,72 @@ impl DdiNixDev {
         session_id: u16,
         payload: &[u8],
         seal: DdiTransportSeal,
+        oob: &[OobRaw],
         submit: impl FnOnce(&mut TborSecureCmd) -> nix::Result<i32>,
     ) -> DdiResult<(Vec<u8>, DdiTransportSeal)> {
-        if payload.len() > 8192 || (op == 1 && payload.is_empty()) {
+        /// Maximum payload/response size accepted by the sealed TBOR
+        /// transport IOCTL.
+        const MAX_SECURE_PAYLOAD_LEN: usize = 8192;
+
+        if payload.len() > MAX_SECURE_PAYLOAD_LEN
+            || (op == TSRA_TBOR_TRANSPORT_OP_SECURE && payload.is_empty())
+            || !matches!(
+                op,
+                TSRA_TBOR_TRANSPORT_OP_PROBE
+                    | TSRA_TBOR_TRANSPORT_OP_SECURE
+                    | TSRA_TBOR_TRANSPORT_OP_FLUSH_SESSION
+            )
+            || (op != TSRA_TBOR_TRANSPORT_OP_SECURE && (!payload.is_empty() || !oob.is_empty()))
+            || oob.len() > TSRA_MAX_DATA_XFER_BUFFERS
+            || oob.iter().any(|item| {
+                item.addr.is_null()
+                    || item.len == 0
+                    || item.len > TSRA_MAX_DATA_XFER_PER_BUFFER as usize
+            })
+        {
+            tracing::warn!(
+                op,
+                payload_length = payload.len(),
+                oob_len = oob.len(),
+                "Invalid secure IOCTL request"
+            );
             return Err(DdiError::InvalidParameter);
         }
-        let mut response = if op == 1 { vec![0u8; 8192] } else { Vec::new() };
+        let mut response = if op == TSRA_TBOR_TRANSPORT_OP_SECURE {
+            vec![0u8; MAX_SECURE_PAYLOAD_LEN]
+        } else {
+            Vec::new()
+        };
         let mut cmd = TborSecureCmd::default();
         cmd.generic.hdr.ioctl_data_size = mem::size_of::<TborSecureCmd>() as u32;
-        cmd.generic.hdr.timeout = 100;
-        cmd.generic.in_data.rsvd1 = 2;
+        cmd.generic.hdr.timeout = TSRA_IOCTL_TIMEOUT_MS;
+        // The driver hard-requires `opc == 2` for this secure/encrypted
+        // TBOR ioctl too (see `tsra_hsm_gen2_validate_secure_cmd`'s
+        // `generic->in.opc != 2` check), so this reuses the same
+        // OP_TBOR constant as the plain TBOR path rather than a distinct
+        // value.
+        cmd.generic.in_data.opc = OP_TBOR;
         cmd.generic.in_data.session_control_flags = SessionControlFlags::new()
             .with_kind(3)
             .with_session_id_is_valid(true);
         cmd.generic.in_data.session_id = session_id;
+        cmd.generic.in_data.command_set = if oob.is_empty() {
+            TsraCpCmdSet::Generic
+        } else {
+            TsraCpCmdSet::DataXfer
+        };
+        cmd.data_xfer.buffer_count = oob.len() as u32;
+        for (dst, item) in cmd.data_xfer.buffers.iter_mut().zip(oob) {
+            *dst = DataXferBuffer {
+                xfer_length: item.len as u32,
+                flags: if item.dev_write {
+                    TSRA_DATA_XFER_BUF_DEV_WRITE
+                } else {
+                    0
+                },
+                buffer_addr: item.addr,
+            };
+        }
         cmd.generic.in_data.src_length = payload.len() as u32;
         cmd.generic.in_data.dst_length = response.len() as u32;
         if !payload.is_empty() {
@@ -979,54 +1053,6 @@ impl DdiNixDev {
         ))
     }
 
-    fn exec_secure_data_xfer_with(
-        &self,
-        session_id: u16,
-        payload: &[u8],
-        seal: DdiTransportSeal,
-        oob: &[OobRaw],
-        submit: impl FnOnce(&mut TborSecureDataXferCmd) -> nix::Result<i32>,
-    ) -> DdiResult<(Vec<u8>, DdiTransportSeal)> {
-        if oob.is_empty()
-            || oob.len() > TSRA_MAX_DATA_XFER_BUFFERS
-            || oob.iter().any(|item| {
-                item.addr.is_null()
-                    || item.len == 0
-                    || item.len > TSRA_MAX_DATA_XFER_PER_BUFFER as usize
-            })
-        {
-            return Err(DdiError::InvalidParameter);
-        }
-        self.exec_secure_ioctl_with(1, session_id, payload, seal, |inner| {
-            let mut cmd = TborSecureDataXferCmd {
-                data_xfer_cmd: TsraCpDataXferCmd {
-                    generic_cmd: mem::take(&mut inner.generic),
-                    ..Default::default()
-                },
-                transport: mem::take(&mut inner.transport),
-            };
-            cmd.data_xfer_cmd.generic_cmd.hdr.ioctl_data_size =
-                mem::size_of::<TborSecureDataXferCmd>() as u32;
-            cmd.data_xfer_cmd.generic_cmd.in_data.command_set = TsraCpCmdSet::DataXfer;
-            cmd.data_xfer_cmd.data_xfer.buffer_count = oob.len() as u32;
-            for (dst, item) in cmd.data_xfer_cmd.data_xfer.buffers.iter_mut().zip(oob) {
-                *dst = DataXferBuffer {
-                    xfer_length: item.len as u32,
-                    flags: if item.dev_write {
-                        TSRA_DATA_XFER_BUF_DEV_WRITE
-                    } else {
-                        0
-                    },
-                    buffer_addr: item.addr,
-                };
-            }
-            let result = submit(&mut cmd);
-            inner.generic = cmd.data_xfer_cmd.generic_cmd;
-            inner.transport = cmd.transport;
-            result
-        })
-    }
-
     /// Shared TBOR exec path (see [`DdiDev::exec_op_tbor`]). `oob` items
     /// must stay borrowed by the caller for the duration of the call.
     fn exec_tbor<T: TborOpReq>(
@@ -1035,10 +1061,6 @@ impl DdiNixDev {
         req: &T,
         oob: &[OobRaw],
     ) -> DdiResult<T::OpResp> {
-        /// SQE opcode that routes the command through the firmware's
-        /// TBOR dispatcher (see `fw/core/lib/src/op.rs::OP_TBOR`).
-        const OP_TBOR: u16 = 2;
-
         // Determine whether this TBOR call needs to route through
         // the driver's Large-Data-Transfer path.
         // When `oob` is non-empty, the driver
@@ -1076,13 +1098,12 @@ impl DdiNixDev {
         //       TsraCpGenericCmd payload; may be wrapped in
         //       TsraCpDataXferCmd below). ─────────────────────────
         let mut inner = TsraCpGenericCmd::default();
-        inner.hdr.app_cmd_id = 0xCD1DDEAD;
-        inner.hdr.timeout = 100; // ms
+        inner.hdr.app_cmd_id = APP_CMD_ID;
+        inner.hdr.timeout = TSRA_IOCTL_TIMEOUT_MS;
 
-        // The Rust field `rsvd1` aliases the driver UAPI's
-        // `__u16 opc` field. OP_TBOR routes the request through
-        // `handle_tbor_op` instead of `handle_mbor_op`.
-        inner.in_data.rsvd1 = OP_TBOR;
+        // OP_TBOR routes the request through `handle_tbor_op` instead
+        // of `handle_mbor_op`.
+        inner.in_data.opc = OP_TBOR;
         // `command_set` (`sqe.cmd.set` on the wire) selects between
         // the legacy session flow (`Generic == 0x0`) and the new
         // Large-Data-Transfer flow (`0x1`). Firmware uses this to
@@ -1298,8 +1319,8 @@ impl DdiDev for DdiNixDev {
         }
 
         cmd.hdr.ioctl_data_size = mem::size_of::<TsraCpGenericCmd>() as u32;
-        cmd.hdr.app_cmd_id = 0xCD1DDEAD;
-        cmd.hdr.timeout = 100; // in ms
+        cmd.hdr.app_cmd_id = APP_CMD_ID;
+        cmd.hdr.timeout = TSRA_IOCTL_TIMEOUT_MS;
 
         cmd.in_data.command_set = TsraCpCmdSet::Generic;
 
@@ -1408,9 +1429,6 @@ impl DdiDev for DdiNixDev {
         seal: DdiTransportSeal,
         oob_items: &mut [TborOobItem<'_>],
     ) -> DdiResult<(Vec<u8>, DdiTransportSeal)> {
-        if oob_items.is_empty() {
-            return self.exec_secure_ioctl(1, session_id, payload, seal);
-        }
         let oob: Vec<OobRaw> = oob_items
             .iter_mut()
             .map(|item| OobRaw {
@@ -1419,15 +1437,27 @@ impl DdiDev for DdiNixDev {
                 addr: item.dma_ptr(),
             })
             .collect();
-        self.exec_secure_data_xfer_with(session_id, payload, seal, &oob, |cmd| {
-            // SAFETY: cmd and the caller's input/output slices stay valid through completion.
-            unsafe { tsra_tbor_secure_data_xfer_ioctl(self.file.read().as_raw_fd(), cmd) }
-        })
+        self.exec_secure_ioctl_with(
+            TSRA_TBOR_TRANSPORT_OP_SECURE,
+            session_id,
+            payload,
+            seal,
+            &oob,
+            |cmd| {
+                // SAFETY: cmd and the caller's input/output slices stay valid through completion.
+                unsafe { tsra_ctrl_path_encrypt_decrypt_ioctl(self.file.read().as_raw_fd(), cmd) }
+            },
+        )
     }
 
     fn flush_session(&self, session_id: u16) -> DdiResult<()> {
-        self.exec_secure_ioctl(2, session_id, &[], DdiTransportSeal::default())
-            .map(|_| ())
+        self.exec_secure_ioctl(
+            TSRA_TBOR_TRANSPORT_OP_FLUSH_SESSION,
+            session_id,
+            &[],
+            DdiTransportSeal::default(),
+        )
+        .map(|_| ())
     }
 
     /// Execute AES GCM operation (encryption/decryption) with slice-based buffers
@@ -1474,8 +1504,8 @@ impl DdiDev for DdiNixDev {
         let mut cmd = TsraFpCmd::default();
 
         cmd.hdr.ioctl_data_size = mem::size_of::<TsraFpCmd>() as u32;
-        cmd.hdr.app_cmd_id = 0xCD1DDEAD;
-        cmd.hdr.timeout = 100; // in ms
+        cmd.hdr.app_cmd_id = APP_CMD_ID;
+        cmd.hdr.timeout = TSRA_IOCTL_TIMEOUT_MS;
 
         // Extract the aad
         let aad = gcm_params.aad.unwrap_or_default();
@@ -1679,8 +1709,8 @@ impl DdiDev for DdiNixDev {
         let mut cmd = TsraFpCmd::default();
 
         cmd.hdr.ioctl_data_size = mem::size_of::<TsraFpCmd>() as u32;
-        cmd.hdr.app_cmd_id = 0xCD1DDEAD;
-        cmd.hdr.timeout = 100; // in ms
+        cmd.hdr.app_cmd_id = APP_CMD_ID;
+        cmd.hdr.timeout = TSRA_IOCTL_TIMEOUT_MS;
 
         let xts_dul = xts_params.data_unit_len;
         // map the caller provided data unit length to ioctl encoding
@@ -1821,8 +1851,8 @@ impl DdiDev for DdiNixDev {
         let mut cmd = ResetDeviceData::default();
 
         cmd.hdr.ioctl_data_size = mem::size_of::<ResetDeviceData>() as u32;
-        cmd.hdr.app_cmd_id = 0xCD1DDEAD;
-        cmd.hdr.timeout = 100; // in ms
+        cmd.hdr.app_cmd_id = APP_CMD_ID;
+        cmd.hdr.timeout = TSRA_IOCTL_TIMEOUT_MS;
 
         cmd.rst_in_data = ResetDeviceIoctlInData {
             abort_type: AbortType::AppLevelTwoNssr as u32,

@@ -59,6 +59,7 @@ use tsra_fw_hsm_pal_traits::HsmVaultPct;
 use tsra_fw_uno_drivers_part_store::PartStore;
 use tsra_fw_uno_drivers_vault::VaultStorage;
 use tsra_fw_uno_key_vault::KeyVault;
+use tsra_fw_uno_reg_soc::io_gsram::IO_SQ_COUNT;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 use zeroize::Zeroizing;
@@ -82,13 +83,36 @@ fn vault_for_key(io: &UnoHsmIo, key_id: HsmKeyId) -> KeyVault<VaultStorage> {
     KeyVault::new(VaultStorage::with_mask_word(word, bits))
 }
 
-/// A session key's blob as a sealed IO found it, with the vault generation
-/// it was found at.
+/// Where a lookup found a key's blob, with the vault generation it was
+/// found at and the session the key is bound to, if any.
 #[derive(Clone, Copy)]
-pub(crate) struct SessionKeyBlob {
+struct KeyLocation {
     key_id: HsmKeyId,
     generation: u32,
+    session: Option<u16>,
     blob: &'static HsmDmaBuf,
+}
+
+/// Per host IO slot, where its IO found its session's key (see
+/// [`session_key_static`](UnoHsmPal::session_key_static)); cleared when the
+/// slot takes a new IO, so only an IO's own lookups share it. A static
+/// rather than a field of the PAL, so the compiler sees that a lookup
+/// writes nothing else.
+struct SessionKeys([Cell<Option<KeyLocation>>; IO_SQ_COUNT as usize]);
+
+// SAFETY: single-core firmware with cooperative scheduling; only the
+// executor's tasks and run loop use it (no interrupt handler does), and no
+// reference into it outlives a lookup.
+unsafe impl Sync for SessionKeys {}
+
+static SESSION_KEYS: SessionKeys = SessionKeys([const { Cell::new(None) }; IO_SQ_COUNT as usize]);
+
+/// Forgets where host IO slot `index`'s last IO found its session's key.
+#[inline(always)]
+pub(crate) fn forget_session_key(index: usize) {
+    if let Some(cell) = SESSION_KEYS.0.get(index) {
+        cell.set(None);
+    }
 }
 
 /// Whether the IO's partition owns the table of key `key_id`, as
@@ -154,48 +178,69 @@ impl UnoHsmPal {
     }
 
     /// [`vault_key`](HsmVault::vault_key), as a `'static` view.
-    fn vault_key_static(io: &UnoHsmIo, key_id: HsmKeyId) -> HsmResult<&'static HsmDmaBuf> {
-        // One vault view and one entry read serve both the isolation check
-        // and the location: the vault sits in GSRAM, read uncached.
-        let ((table, off, len), session) =
-            vault_for_key(io, key_id).key_location_and_session(key_id)?;
-        Self::check_key_session(io, session)?;
-        Ok(blob_ref(table, off, len))
-    }
-
-    /// [`vault_key`](HsmVault::vault_key) for the session key that a sealed
-    /// IO's request is opened with and its response sealed with: the second
-    /// lookup takes the first's blob instead of reading the key's entry out
-    /// of GSRAM again, unless the vault has been written since or the
-    /// partition no longer owns the key's table.
-    pub(crate) fn session_key_blob(
-        &self,
+    #[inline]
+    pub(crate) fn vault_key_static(
         io: &UnoHsmIo,
         key_id: HsmKeyId,
     ) -> HsmResult<&'static HsmDmaBuf> {
-        let generation = VaultStorage::generation();
-        let cell = self.io_session_key.get(usize::from(io.index()));
-        if let Some(found) = cell.and_then(Cell::get)
+        Self::locate_key(io, key_id).map(|found| found.blob)
+    }
+
+    /// [`vault_key_static`](Self::vault_key_static) for the key of the
+    /// session of the IO in host IO slot `io.index()`.
+    ///
+    /// The key's entry sits in GSRAM, read uncached, and a sealed IO looks
+    /// up its session's key three times (to open its request, check its API
+    /// revision, and seal its response). So the slot keeps where the IO's
+    /// first lookup found the key, and a later lookup takes it from there
+    /// while the vault is unwritten since, checking again that the IO's
+    /// partition owns the key's table and may use a key bound to a session,
+    /// as reading the entry would. Only the IO's own lookups share it, so it
+    /// saves as much however many partitions and sessions there are. That
+    /// check is inlined; the lookup that reads the entry is not.
+    #[inline(always)]
+    pub(crate) fn session_key_static(
+        io: &UnoHsmIo,
+        key_id: HsmKeyId,
+    ) -> HsmResult<&'static HsmDmaBuf> {
+        let Some(cell) = SESSION_KEYS.0.get(usize::from(io.index())) else {
+            return Self::vault_key_static(io, key_id);
+        };
+        if let Some(found) = cell.get()
             && found.key_id == key_id
-            && found.generation == generation
+            && found.generation == VaultStorage::generation()
             && owns_key_table(io, key_id)
         {
+            Self::check_key_session(io, found.session)?;
             return Ok(found.blob);
         }
-        let blob = Self::vault_key_static(io, key_id)?;
-        if let Some(cell) = cell {
-            cell.set(Some(SessionKeyBlob {
-                key_id,
-                generation,
-                blob,
-            }));
-        }
-        Ok(blob)
+        let found = Self::locate_key(io, key_id)?;
+        cell.set(Some(found));
+        Ok(found.blob)
+    }
+
+    /// Reads key `key_id`'s entry: where its blob is at the vault's current
+    /// generation, once the IO may use the key.
+    #[inline(never)]
+    fn locate_key(io: &UnoHsmIo, key_id: HsmKeyId) -> HsmResult<KeyLocation> {
+        let generation = VaultStorage::generation();
+        // One vault view and one entry read serve both the isolation check
+        // and the location.
+        let ((table, off, len), session) =
+            vault_for_key(io, key_id).key_location_and_session(key_id)?;
+        Self::check_key_session(io, session)?;
+        Ok(KeyLocation {
+            key_id,
+            generation,
+            session,
+            blob: blob_ref(table, off, len),
+        })
     }
 
     /// The isolation check of
     /// [`enforce_session_key_isolation`](Self::enforce_session_key_isolation)
     /// on a key's already-read session binding.
+    #[inline(always)]
     fn check_key_session(io: &UnoHsmIo, bound: Option<u16>) -> HsmResult<()> {
         let Some(bound) = bound else {
             return Ok(());

@@ -649,7 +649,6 @@ dormant (not built).
 
 ### Stress Tool
 
-A standalone CLI tool for long-running, multi-process resiliency testing:
-`tools/resiliency_stress/`. It is currently dormant (not a workspace
-member). See its
-[README](../../tools/resiliency_stress/README.md) for usage and options.
+The dormant standalone resiliency stress tool has been removed. A replacement
+will be written later. The workspace stress tests described above remain
+available.

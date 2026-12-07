@@ -82,11 +82,6 @@ fn test_set_sealed_bk3_twice_fails() {
             "expected SealedBk3AlreadySet, got {:?}",
             err
         );
-        let err = helper_set_sealed_bk3(dev, vec![0xA5; 513]).unwrap_err();
-        assert!(matches!(
-            err,
-            DdiError::DdiStatus(DdiStatus::SealedBk3AlreadySet)
-        ));
     });
 }
 

@@ -12,6 +12,29 @@ pub fn helper_ecdh_key_exchange(
     key_type: DdiKeyType,
     key_properties: DdiKeyProperties,
 ) -> Result<DdiEcdhKeyExchangeCmdResp, DdiError> {
+    helper_ecdh_key_exchange_with_tag(
+        dev,
+        sess_id,
+        rev,
+        priv_key_id,
+        pub_key_der,
+        None,
+        key_type,
+        key_properties,
+    )
+}
+
+/// Perform ECDH key exchange with an optional key tag, forwarded unchanged.
+pub fn helper_ecdh_key_exchange_with_tag(
+    dev: &<TsraDdi as Ddi>::Dev,
+    sess_id: Option<u16>,
+    rev: Option<DdiApiRev>,
+    priv_key_id: u16,
+    pub_key_der: MborByteArray<192>,
+    key_tag: Option<u16>,
+    key_type: DdiKeyType,
+    key_properties: DdiKeyProperties,
+) -> Result<DdiEcdhKeyExchangeCmdResp, DdiError> {
     // Perform Ecdh exchange for each pair
     let req = DdiEcdhKeyExchangeCmdReq {
         hdr: DdiReqHdr {
@@ -22,7 +45,7 @@ pub fn helper_ecdh_key_exchange(
         data: DdiEcdhKeyExchangeReq {
             priv_key_id,
             pub_key_der,
-            key_tag: None,
+            key_tag,
             key_type,
             key_properties: key_properties
                 .try_into()

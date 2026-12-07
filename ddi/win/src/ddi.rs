@@ -44,6 +44,7 @@ use winapi::um::setupapi::SP_DEVICE_INTERFACE_DATA;
 use winapi::um::setupapi::SP_DEVICE_INTERFACE_DETAIL_DATA_A;
 use winapi::um::setupapi::SP_DEVINFO_DATA;
 use winapi::um::winioctl::CTL_CODE;
+use winapi::um::winioctl::FILE_DEVICE_CRYPT_PROVIDER;
 use winapi::um::winioctl::FILE_READ_ACCESS;
 use winapi::um::winioctl::FILE_WRITE_ACCESS;
 use winapi::um::winioctl::METHOD_BUFFERED;
@@ -53,6 +54,7 @@ use winapi::um::winnt::REG_MULTI_SZ;
 use winapi::DEFINE_GUID;
 
 use crate::dev::DdiWinDev;
+use crate::dev::TSRA_IOCTL_QUERY_DEVICE_INFO;
 
 const MAX_MC_DEVICES_SUPPORTED: u32 = 10;
 
@@ -425,8 +427,8 @@ pub(crate) fn pci_identity(pci_info: &[u8]) -> DdiResult<(u16, u16)> {
 /// * Option<DevInfo> Information about the device
 fn query_device_info(path: &str) -> DdiResult<DevInfo> {
     let ioctl_code: DWORD = CTL_CODE(
-        0x3F,
-        0x400,
+        FILE_DEVICE_CRYPT_PROVIDER,
+        TSRA_IOCTL_QUERY_DEVICE_INFO,
         METHOD_BUFFERED,
         FILE_READ_ACCESS | FILE_WRITE_ACCESS,
     );

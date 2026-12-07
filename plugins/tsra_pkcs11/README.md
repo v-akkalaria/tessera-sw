@@ -47,6 +47,13 @@ the spec requires). Implemented so far:
   sets (`CKA_LOCAL`, `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`,
   `CKA_KEY_GEN_MECHANISM`, `CKA_UNIQUE_ID`, and `CKA_TRUSTED` TRUE, which is
   the Security Officer's: `CKR_ATTRIBUTE_READ_ONLY`).
+  A public key needs `CKA_KEY_TYPE`, an EC one also `CKA_EC_PARAMS` and
+  `CKA_EC_POINT`, an RSA one `CKA_MODULUS` and `CKA_PUBLIC_EXPONENT`
+  (`CKR_TEMPLATE_INCOMPLETE`), none of them empty
+  (`CKR_ATTRIBUTE_VALUE_INVALID`). The curve must be P-256, P-384 or P-521
+  (`CKR_CURVE_NOT_SUPPORTED`) and the point a DER OCTET STRING holding an
+  uncompressed point of that curve's length (`CKR_ATTRIBUTE_VALUE_INVALID`);
+  whether it lies on the curve is not checked.
   `CKA_VALUE` of a sensitive key answers `CKR_ATTRIBUTE_SENSITIVE`.
   `C_SetAttributeValue` changes only the attributes PKCS#11 marks modifiable
   for the object's class (label, ID, dates, usage flags), and applies a
@@ -460,6 +467,13 @@ owns with mode 0700, so `C_Initialize` fails.
 This is the agreed user-role and PIN behaviour. The module logs in with the
 device's V1 session, whose credential is a 16-byte partition ID plus a
 16-byte PIN, so the token has exactly one user.
+
+It opens the partition at device API revision 1.0, as the OpenSSL provider
+and engine do. A device that serves only revision 2.x takes no V1 session:
+its slot is listed, but `C_GetTokenInfo`, `C_OpenSession`,
+`C_GetMechanismList` and `C_GetMechanismInfo` return
+`CKR_TOKEN_NOT_RECOGNIZED`, and the debug trace (`TSRA_PKCS11_DEBUG=1`)
+names the revisions the device serves.
 
 - `C_Login` as `CKU_USER` is the only login; `C_LoginUser` is the same call
   and ignores the username. `CKU_SO` returns `CKR_USER_TYPE_INVALID`.

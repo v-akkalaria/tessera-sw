@@ -110,20 +110,14 @@ fn test_toggle_fips_approved_state() {
     println!("baseline: {baseline:?}");
 
     if !fresh || !expected_approved {
-        let toggled = helper_test_action_cmd(
-            &mut dev,
-            session_id,
-            TestActionRequest::ToggleFipsApprovedState,
-        )
-        .expect("ToggleFipsApprovedState (requires fips_validation_hooks)");
+        let toggled =
+            helper_test_action_cmd(&dev, session_id, TestActionRequest::ToggleFipsApprovedState)
+                .expect("ToggleFipsApprovedState (requires fips_validation_hooks)");
         // Restore the firmware state even if the intermediate read failed.
         let during = Indicators::read(&observer);
-        let restored = helper_test_action_cmd(
-            &mut dev,
-            session_id,
-            TestActionRequest::ToggleFipsApprovedState,
-        )
-        .expect("restore firmware approval");
+        let restored =
+            helper_test_action_cmd(&dev, session_id, TestActionRequest::ToggleFipsApprovedState)
+                .expect("restore firmware approval");
         let after = Indicators::read(&observer).expect("read restored indicators");
 
         for reply in [toggled, restored] {

@@ -21,6 +21,63 @@ fn brand(b: &[u8]) -> &HsmDmaBuf {
     unsafe { HsmDmaBuf::from_raw(b) }
 }
 
+#[test]
+fn generated_encoder_helpers_preserve_aligned_wire_fields() {
+    let mut buf = [0xa5; 48];
+    let mut offset = 1;
+    encode::write_padding(&mut buf, 24, &mut offset, 8, 8).expect("padding");
+    encode::write_buffer(&mut buf, 24, &mut offset, 12, 7, b"abc", 1, 3).expect("buffer");
+    assert_eq!(
+        &buf[8..16],
+        &[0x24, 0x00, 0xe0, 0x01, 0x1c, 0x00, 0x60, 0x08]
+    );
+    assert_eq!(&buf[25..32], &[0; 7]);
+    assert_eq!(&buf[32..35], b"abc");
+    assert_eq!(offset, 11);
+    assert_eq!(buf[24], 0xa5);
+    assert!(buf[35..].iter().all(|byte| *byte == 0xa5));
+}
+
+#[test]
+fn generated_encoder_helpers_reject_invalid_bounds_without_panicking() {
+    let mut buf = [0xa5; 32];
+    for (data_start, offset, toc_offset, alignment) in [
+        (24, 0, 8, 0),
+        (usize::MAX, 1, 8, 8),
+        (24, usize::MAX, 8, 8),
+        (24, 1, usize::MAX, 8),
+        (24, 9, 8, 8),
+    ] {
+        let mut actual = offset;
+        assert!(
+            encode::write_padding(&mut buf, data_start, &mut actual, toc_offset, alignment)
+                .is_err()
+        );
+        assert_eq!(actual, offset);
+        assert_eq!(buf, [0xa5; 32]);
+    }
+    for (data_start, offset, toc_offset) in [
+        (usize::MAX, 1, 8),
+        (24, usize::MAX, 8),
+        (24, 0, usize::MAX),
+        (24, 9, 8),
+    ] {
+        let mut actual = offset;
+        assert_eq!(
+            encode::write_buffer(&mut buf, data_start, &mut actual, toc_offset, 7, b"x", 1, 1),
+            Err(HsmError::TborBufferTooSmall)
+        );
+        assert_eq!(actual, offset);
+        assert_eq!(buf, [0xa5; 32]);
+    }
+    let mut offset = 0;
+    assert_eq!(
+        encode::write_buffer(&mut buf, 32, &mut offset, 8, 7, b"xx", 1, 1),
+        Err(HsmError::TborDataTooLarge)
+    );
+    assert_eq!(buf, [0xa5; 32]);
+}
+
 // ── Spec Worked Example 1: Simple Request ──────────────────────────────
 
 #[test]
@@ -376,6 +433,50 @@ fn max_toc_entries() {
 }
 
 // ── Error cases ────────────────────────────────────────────────────────
+
+#[test]
+fn from_head_reuses_a_parse_only_for_its_storage() {
+    let mut buf = [0u8; 256];
+    let msg = RequestEncoder::new(&mut buf, (1, 1), 0x0A)
+        .session_id(43)
+        .unwrap()
+        .buffer(b"Hello")
+        .unwrap()
+        .finish()
+        .unwrap();
+    let head = RequestView::parse(brand(msg)).unwrap().head();
+
+    let view = RequestView::from_head(brand(msg), &head).unwrap();
+    assert_eq!(view.opcode(), 0x0A);
+    assert!(matches!(view.toc_entry(1), TocEntry::Buffer(data) if data == b"Hello"));
+
+    // Any other storage is parsed in full: a copy elsewhere, or a prefix.
+    let mut copy = msg.to_vec();
+    copy[4] |= 0x1F;
+    let err = RequestView::from_head(brand(&copy), &head).unwrap_err();
+    assert_eq!(err, HsmError::TborMessageTruncated);
+    let err = RequestView::from_head(brand(&msg[..2]), &head).unwrap_err();
+    assert_eq!(err, HsmError::TborBufferTooShort);
+}
+
+#[test]
+fn from_head_revalidates_toc_entries_past_its_head() {
+    let mut buf = [0u8; 256];
+    let mut enc = RequestEncoder::new(&mut buf, (1, 1), 0x0A);
+    for i in 0..5u8 {
+        enc = enc.uint8(i).unwrap();
+    }
+    let len = enc.buffer(b"Hello").unwrap().finish().unwrap().len();
+    let head = RequestView::parse(brand(&buf[..len])).unwrap().head();
+
+    // The sixth TOC entry lies past the head, so a reuse of the parse reads
+    // it out of the message: changed since, it must be rejected, not used.
+    let at = toc::REQ_HEADER_LEN + 5 * 4;
+    let word = u32::from_be_bytes(buf[at..at + 4].try_into().unwrap()) | 0x1FFF;
+    buf[at..at + 4].copy_from_slice(&word.to_be_bytes());
+    let err = RequestView::from_head(brand(&buf[..len]), &head).unwrap_err();
+    assert_eq!(err, HsmError::TborOffsetLengthOutOfBounds);
+}
 
 #[test]
 fn decode_buffer_too_short() {

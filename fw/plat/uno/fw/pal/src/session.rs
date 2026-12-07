@@ -38,6 +38,8 @@ use tsra_fw_hsm_pal_traits::SESSION_AUTH_BINDING_LEN;
 use tsra_fw_hsm_pal_traits::SESSION_MASKING_KEY_LEN;
 use tsra_fw_hsm_pal_traits::SESSION_PARAM_KEY_LEN;
 use tsra_fw_hsm_pal_traits::SESSION_PENDING_BLOB_MAX;
+use tsra_fw_hsm_pal_traits::SESSION_TRANSPORT_KEY_LEN;
+use tsra_fw_hsm_pal_traits::SESSION_TRANSPORT_SALT_LEN;
 use tsra_fw_hsm_pal_traits::SESSION_TRANSPORT_SECRET_LEN;
 use tsra_fw_single_cell::SingleCell;
 use tsra_fw_uno_drivers_part_store::NUM_PARTITIONS;
@@ -90,6 +92,78 @@ fn m2h_count(pid: u8, id: HsmSessId) -> HsmResult<&'static SingleCell<u64>> {
         .get(usize::from(pid))
         .and_then(|slots| slots.get(usize::from(u16::from(id))))
         .ok_or(HsmError::SessionNotFound)
+}
+
+/// The nonce salt of transport key `key`: the first bytes of every nonce it
+/// takes, drawn afresh by each session's handshake.
+pub(crate) fn transport_salt(key: &HsmSessionTransportKey<'_>) -> [u8; SESSION_TRANSPORT_SALT_LEN] {
+    let mut salt = [0; SESSION_TRANSPORT_SALT_LEN];
+    salt.copy_from_slice(&key.nonce(0)[..SESSION_TRANSPORT_SALT_LEN]);
+    salt
+}
+
+/// The rest of [`UnoHsmPal::check_opened_under`], once the vault has changed
+/// since `io`'s session was last found: fails if `io` opened its request
+/// under slot `id` and the H2m salt in `blob`, at `keys_off` with its key, is
+/// not the one it found then; otherwise keeps the vault's generation for it.
+#[cold]
+#[inline(never)]
+fn recheck_salt(io: &UnoHsmIo, id: HsmSessId, blob: &[u8], keys_off: usize) -> HsmResult<()> {
+    let Some(opened) = crate::io::opened_under(io) else {
+        return Ok(());
+    };
+    if opened.id != Some(id) {
+        return Ok(());
+    }
+    let at = keys_off + SESSION_TRANSPORT_KEY_LEN;
+    let now = blob
+        .get(at..at + SESSION_TRANSPORT_SALT_LEN)
+        .and_then(|s| <[u8; SESSION_TRANSPORT_SALT_LEN]>::try_from(s).ok());
+    if now != Some(opened.salt) {
+        return Err(HsmError::SessionNotFound);
+    }
+    crate::io::set_opened(io, id, opened.salt);
+    Ok(())
+}
+
+impl UnoHsmPal {
+    /// Fails if `io` opened its sealed request under slot `id` and the
+    /// session now in it, whose `blob` holds its `h2m ‖ m2h` transport
+    /// secrets at `keys_off`, is another one: a request authenticated under
+    /// one session must not act on a session that has since taken its slot.
+    /// Each handshake draws its own H2m salt, which tells the two apart; the
+    /// salt is read again only once the vault has changed, as it must for a
+    /// session to leave or take a slot.
+    ///
+    /// The accessors that act on a session check it. The HSM→VM sequence
+    /// number is drawn only straight after its key, without yielding, and a
+    /// Pending session is pinned by the partition lock from its request's
+    /// open through its promotion.
+    #[inline(always)]
+    fn check_opened_under(
+        &self,
+        io: &UnoHsmIo,
+        id: HsmSessId,
+        blob: &[u8],
+        keys_off: usize,
+    ) -> HsmResult<()> {
+        if crate::io::opened_unchanged(io) {
+            return Ok(());
+        }
+        recheck_salt(io, id, blob, keys_off)
+    }
+
+    /// [`check_opened_under`](Self::check_opened_under) slot `id`'s session
+    /// as it is now, for the accessors that do not otherwise read its blob.
+    fn check_slot_opened_under(&self, io: &UnoHsmIo, id: HsmSessId) -> HsmResult<()> {
+        if crate::io::opened_unchanged(io)
+            || crate::io::opened_under(io).is_none_or(|opened| opened.id != Some(id))
+        {
+            return Ok(());
+        }
+        self.session_transport_key(io, id, HsmSessionTransportDir::H2m)
+            .map(|_| ())
+    }
 }
 
 impl HsmSessionManager for UnoHsmPal {
@@ -151,6 +225,7 @@ impl HsmSessionManager for UnoHsmPal {
     }
 
     fn session_psk_changed(&self, io: &UnoHsmIo, id: HsmSessId) -> HsmResult<bool> {
+        self.check_slot_opened_under(io, id)?;
         SessionStore::partition(io.pid())?.psk_changed(id)
     }
 
@@ -169,9 +244,11 @@ impl HsmSessionManager for UnoHsmPal {
         }
         let kid = table.physical_id(id)?;
         let mut vault = crate::vault::vault(io);
-        if vault.key(kid)?.len() != SESSION_EX_BLOB_SIZE {
+        let blob = vault.key(kid)?;
+        if blob.len() != SESSION_EX_BLOB_SIZE {
             return Err(HsmError::InvalidPermissions);
         }
+        self.check_opened_under(io, id, blob, SESSION_EX_KEYS_OFF)?;
         vault.update(kid, SESSION_EX_AUTH_OFF, binding)?;
         table.set_psk_changed(id, changed)
     }
@@ -262,6 +339,7 @@ impl HsmSessionManager for UnoHsmPal {
         // bulk-key create for this session either finishes first (and is
         // deleted below) or observes the session as gone.
         let _guard = self.fp_bulk_lock.lock().await;
+        self.check_slot_opened_under(io, id)?;
 
         let mut table = SessionStore::partition(io.pid())?;
 
@@ -409,15 +487,18 @@ impl HsmSessionManager for UnoHsmPal {
     fn session_api_revision(&self, io: &UnoHsmIo, id: HsmSessId) -> HsmResult<HsmApiRevision> {
         let table = SessionStore::partition(io.pid())?;
         let revision = match table.state(id) {
-            HsmSessionState::Pending => self
-                .vault_key(io, table.pending_phys(id)?)?
-                .get(..4)
-                .ok_or(HsmError::InvalidArg)?,
+            HsmSessionState::Pending => {
+                self.check_slot_opened_under(io, id)?;
+                self.vault_key(io, table.pending_phys(id)?)?
+                    .get(..4)
+                    .ok_or(HsmError::InvalidArg)?
+            }
             HsmSessionState::Active => {
-                let blob = self.vault_key(io, table.physical_id(id)?)?;
+                let blob = Self::session_key_static(io, table.physical_id(id)?)?;
                 if blob.len() != SESSION_EX_BLOB_SIZE {
                     return Err(HsmError::InvalidPermissions);
                 }
+                self.check_opened_under(io, id, blob, SESSION_EX_KEYS_OFF)?;
                 &blob[SESSION_API_REV_SIZE..SESSION_EX_PARAM_OFF]
             }
             _ => return Err(HsmError::SessionNotFound),
@@ -510,6 +591,7 @@ impl HsmSessionManager for UnoHsmPal {
         if blob.len() != SESSION_EX_BLOB_SIZE {
             return Err(HsmError::InvalidPermissions);
         }
+        self.check_opened_under(io, id, blob, SESSION_EX_KEYS_OFF)?;
         Ok(blob
             .split_at(SESSION_EX_PARAM_OFF)
             .1
@@ -520,7 +602,8 @@ impl HsmSessionManager for UnoHsmPal {
     fn session_masking_key(&self, io: &UnoHsmIo, id: HsmSessId) -> HsmResult<&HsmDmaBuf> {
         let table = SessionStore::partition(io.pid())?;
         let physical_id = table.physical_id(id)?;
-        let blob = self.vault_key(io, physical_id)?;
+        let blob = Self::session_key_static(io, physical_id)?;
+        self.check_opened_under(io, id, blob, SESSION_EX_KEYS_OFF)?;
         // The masking key follows `api_rev` in a legacy MBOR `Session`
         // blob (80 B `aes32 ‖ hmac48` cbc key), or `api_rev ‖ param_key`
         // in a `SessionEx` blob (32 B AES-256-GCM aead key); pick the
@@ -542,6 +625,7 @@ impl HsmSessionManager for UnoHsmPal {
         if blob.len() != SESSION_EX_BLOB_SIZE {
             return Err(HsmError::InvalidPermissions);
         }
+        self.check_opened_under(io, id, blob, SESSION_EX_KEYS_OFF)?;
         Ok(blob
             .split_at(SESSION_EX_AUTH_OFF)
             .1
@@ -569,7 +653,7 @@ impl HsmSessionManager for UnoHsmPal {
                 (blob, off)
             }
             HsmSessionState::Active => {
-                let blob = self.session_key_blob(io, table.physical_id(id)?)?;
+                let blob = Self::session_key_static(io, table.physical_id(id)?)?;
                 if blob.len() != SESSION_EX_BLOB_SIZE {
                     return Err(HsmError::InvalidPermissions);
                 }
@@ -577,6 +661,7 @@ impl HsmSessionManager for UnoHsmPal {
             }
             _ => return Err(HsmError::SessionNotFound),
         };
+        self.check_opened_under(io, id, blob, keys_off)?;
         let offset = match dir {
             HsmSessionTransportDir::H2m => keys_off,
             HsmSessionTransportDir::M2h => keys_off + SESSION_TRANSPORT_SECRET_LEN,

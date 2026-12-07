@@ -3,6 +3,8 @@
 
 //! Integration tests for the TBOR `EccVerify` command.
 
+use tsra_crypto::aead_envelope::AeadAlg;
+use tsra_crypto::aead_envelope::HEADER_LEN;
 use tsra_crypto::testvectors::ecc::ECC_P256_TEST_VECTORS;
 use tsra_crypto::testvectors::ecc::ECC_P384_TEST_VECTORS;
 use tsra_crypto::testvectors::ecc::ECC_P521_TEST_VECTORS;
@@ -228,6 +230,55 @@ fn ecc_verify_all_curve_hash_pairs() {
                 curve,
             );
         }
+    }
+}
+
+/// Stored IV suffix changes are ignored, but nonce and ciphertext/tag changes fail.
+#[test]
+fn ecc_verify_masked_key_iv_suffix() {
+    const GCM_NONCE_LEN: usize = 12;
+
+    let ctx = TestCtx::new();
+    let session = finalized_co_session(&ctx);
+    let generated = ctx
+        .tbor(&TborEccGenerateKeyReq {
+            session_id: session.session_id,
+            scope: SCOPE_SESSION,
+            curve: ECC_CURVE_P384,
+            key_usage: KEY_USAGE_SIGN,
+            key_label: Vec::new(),
+        })
+        .expect("EccGenerateKey");
+    let digest = [0x57; 32];
+    let signature = sign_digest(
+        &ctx,
+        session.session_id,
+        generated.masked_key.clone(),
+        &digest,
+        ECC_CURVE_P384,
+    );
+    let req = verify_req(
+        session.session_id,
+        HASH_ALGO_SHA256,
+        generated.masked_key,
+        packed_input(ECC_CURVE_P384, &digest, &signature),
+    );
+    let alg = AeadAlg::AesGcm256;
+    for offset in HEADER_LEN + GCM_NONCE_LEN..HEADER_LEN + alg.iv_len() {
+        let mut changed = req.clone();
+        changed.masked_key[offset] ^= 1;
+        ctx.tbor(&changed)
+            .expect("stored IV suffix does not affect verification");
+    }
+    for offset in [
+        HEADER_LEN,
+        HEADER_LEN + GCM_NONCE_LEN - 1,
+        req.masked_key.len() - alg.tag_len() - 1,
+        req.masked_key.len() - 1,
+    ] {
+        let mut changed = req.clone();
+        changed.masked_key[offset] ^= 1;
+        ctx.expect_fw_reject(&changed, TborStatus::AesGcmDecryptTagDoesNotMatch);
     }
 }
 

@@ -749,7 +749,6 @@ async fn execute_normal(server: &SocketHsm, request: Request) -> Response {
         || (!request.oob_items.is_empty() && sqe[0] & 0x3ff != 2)
         || src_len != request.payload.len()
         || src_len > DMA_BUF_SIZE
-        || dst_cap == 0
         || dst_cap > DMA_BUF_SIZE
     {
         return transport_error(TRANSPORT_INVALID_REQUEST);
@@ -1452,9 +1451,11 @@ mod linux {
                     request.sqe[1] = len as u32;
                     request.sqe[6] = DMA_PAGE_SIZE as u32;
 
-                    for (src_len, dst_cap) in
-                        [(len + 1, DMA_PAGE_SIZE), (len, 0), (len, DMA_BUF_SIZE + 1)]
-                    {
+                    // `dst_cap == 0` is a legitimate request (e.g. session
+                    // close/flush has no destination buffer) and is no
+                    // longer rejected here; only genuinely malformed sizes
+                    // are exercised.
+                    for (src_len, dst_cap) in [(len + 1, DMA_PAGE_SIZE), (len, DMA_BUF_SIZE + 1)] {
                         request.sqe[1] = src_len as u32;
                         request.sqe[6] = dst_cap as u32;
                         request.write_to(&mut client).expect("send invalid request");

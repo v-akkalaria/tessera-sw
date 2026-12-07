@@ -35,6 +35,15 @@ tsra_fw_hsm_undo.workspace = true
 zerocopy.workspace = true
 zeroize = { default-features = false, version = "1.8.1" }
 
+[dev-dependencies]
+# `tsra_fw_hsm_pal_std_uno` does not depend on this crate (it only depends
+# on `tsra_fw_hsm_core_tracing`, a separate logging crate), so this is not
+# a dependency cycle -- just this crate's tests exercising a real platform
+# implementation instead of hand-rolling a mock `HsmPal`.
+async-channel.workspace = true
+tokio = { features = ["macros", "rt", "sync", "time"], workspace = true }
+tsra_fw_hsm_pal_std_uno.workspace = true
+
 [features]
 default = ["std"]
 std = []

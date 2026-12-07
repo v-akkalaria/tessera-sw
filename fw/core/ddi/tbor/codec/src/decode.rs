@@ -27,6 +27,27 @@ pub struct RequestView<'a> {
     head: [u32; HEAD_WORDS],
 }
 
+/// What a successful [`RequestView::parse`] read and validated, kept so a
+/// later decode of the same, unchanged message can skip validating it
+/// again: see [`RequestView::from_head`].
+#[derive(Clone, Copy, Debug)]
+pub struct RequestHead {
+    head: [u32; HEAD_WORDS],
+    addr: usize,
+    len: usize,
+}
+
+impl RequestHead {
+    /// The message's API major and minor revision, as
+    /// [`RequestView::api_rev`] reads it: for a reply encoded over the
+    /// request, without reading its header out of DMA memory again.
+    #[inline]
+    pub fn api_rev(&self) -> (u16, u16) {
+        let [a, b, c, d] = self.head[0].to_ne_bytes();
+        (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]))
+    }
+}
+
 /// Words of a request's start a [`RequestView`] keeps.
 const HEAD_WORDS: usize = 8;
 
@@ -63,8 +84,45 @@ impl<'a> RequestView<'a> {
         let data_size = buf.len() - view.data_start();
 
         // Validate all known offset/length TOC entries.
-        validate_toc_entries(|i| view.toc_word(i), toc_count, data_size)?;
+        validate_toc_entries(|i| view.toc_word(i), 0..toc_count, data_size)?;
 
+        Ok(view)
+    }
+
+    /// What this parse read and validated, for [`from_head`](Self::from_head).
+    #[inline]
+    pub fn head(&self) -> RequestHead {
+        RequestHead {
+            head: self.head,
+            addr: self.buf.as_ptr() as usize,
+            len: self.buf.len(),
+        }
+    }
+
+    /// A view of `buf` from an earlier parse's `head`. When `buf` is the
+    /// storage that parse saw and still starts with the words it validated
+    /// (the header and the TOC entries up to [`TOC_CACHED`]), those are not
+    /// validated again, only the TOC entries past them; otherwise `buf` is
+    /// parsed in full ([`parse()`](Self::parse)). Either way every TOC entry
+    /// is valid as `buf` holds it, which the views built on this one, and
+    /// the mutable decode, read it from.
+    #[inline]
+    pub fn from_head(buf: &'a HsmDmaBuf, head: &RequestHead) -> Result<Self, HsmError> {
+        if buf.as_ptr() as usize != head.addr
+            || buf.len() != head.len
+            || !same_words(&buf.read_head_words().0, &head.head)
+        {
+            return Self::parse(buf);
+        }
+        let view = Self {
+            buf,
+            head: head.head,
+        };
+        validate_toc_entries(
+            |i| view.toc_word(i),
+            TOC_CACHED..view.toc_count(),
+            view.data_size(),
+        )?;
         Ok(view)
     }
 
@@ -204,7 +262,7 @@ impl<'a> ResponseView<'a> {
 
         validate_toc_entries(
             |i| read_toc_word(buf, RESP_HEADER_LEN, i),
-            toc_count,
+            0..toc_count,
             data_size,
         )?;
 
@@ -309,17 +367,25 @@ impl<'a> ResponseView<'a> {
 
 // ── Shared validation ──────────────────────────────────────────────────
 
-/// Validate all TOC entries for structural correctness.
+/// Whether `a` and `b` hold the same words, compared a word at a time
+/// without branching: comparing the arrays calls `memcmp`, which compares
+/// them a byte at a time.
+#[inline(always)]
+fn same_words(a: &[u32; HEAD_WORDS], b: &[u32; HEAD_WORDS]) -> bool {
+    a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// Validate TOC entries `entries` for structural correctness.
 ///
 /// For known offset/length types (2, 5, 6, 7): checks offset+length ≤ data_size.
 /// For fixed-size types: checks uint32 length == 4, uint64 length == 8.
 /// Unknown types (8–63) are silently skipped.
 fn validate_toc_entries(
     toc_word: impl Fn(usize) -> u32,
-    toc_count: usize,
+    entries: core::ops::Range<usize>,
     data_size: usize,
 ) -> Result<(), HsmError> {
-    for i in 0..toc_count {
+    for i in entries {
         let word = toc_word(i);
         let entry_type = raw_toc_entry_type(word);
 

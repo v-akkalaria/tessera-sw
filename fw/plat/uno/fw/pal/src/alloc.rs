@@ -126,6 +126,24 @@ pub(crate) fn reset_io_alloc(pal: &UnoHsmPal, index: u16) {
     }
 }
 
+/// The exchange buffer the run loop allocated for slot `index` to copy a
+/// request into ahead of its task: the first `size` bytes of the slot's DMA
+/// heap, which nothing has been allocated after.
+pub(crate) fn prefetched_exchange(
+    pal: &UnoHsmPal,
+    index: u16,
+    size: usize,
+) -> HsmResult<HsmDmaAllocation<'_>> {
+    if wm(pal, index, DMA).with(|v| *v) != size {
+        return Err(HsmError::InternalError);
+    }
+    let (base, _) = heap_base_cap(index, DMA);
+    // SAFETY: `dma_alloc_exchange` reserved exactly this range for the
+    // slot's IO, the slot's first allocation since its reset, and handed
+    // out no view of it that is still live.
+    Ok(unsafe { HsmDmaAllocation::from_raw_parts(base, size) })
+}
+
 // ── Public test/utility hooks ─────────────────────────────────────
 
 impl UnoHsmPal {
@@ -196,6 +214,13 @@ fn heap_base_cap(io_index: u16, heap: usize) -> (*mut u8, usize) {
             + index * SRAM_IO_BUF_STRIDE as usize;
         (addr as *mut u8, SRAM_IO_BUF_STRIDE as usize)
     }
+}
+
+/// Base of IO slot `index`'s DMA heap, where its exchange buffer starts.
+#[cfg(not(feature = "bulk_crypto"))]
+#[inline(always)]
+pub(crate) fn dma_heap_base(index: u16) -> *mut u8 {
+    heap_base_cap(index, DMA).0
 }
 
 /// Per-IO SRAM (DMA heap) region that may hold IO data, as

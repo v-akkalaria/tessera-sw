@@ -78,6 +78,12 @@ fn create_ec_key_via_engine() {
 
 #[test]
 #[serial]
+fn import_ec_key_via_engine() {
+    run_cli_suite("ec_import", "testfiles/ec_import");
+}
+
+#[test]
+#[serial]
 fn sign_ec_key_via_engine() {
     run_cli_suite("sign", "testfiles/sign");
 }
@@ -116,6 +122,12 @@ fn derive_ec_key_via_engine() {
 #[serial]
 fn hkdf_via_engine() {
     run_cli_suite("hkdf", "testfiles/hkdf");
+}
+
+#[test]
+#[serial]
+fn hmac_via_engine() {
+    run_cli_suite("hmac", "testfiles/hmac");
 }
 
 #[test]

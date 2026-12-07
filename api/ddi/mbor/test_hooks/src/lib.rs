@@ -21,9 +21,11 @@ mod get_priv_key;
 mod get_rng;
 mod raw_key_import;
 mod test_action;
+mod test_capabilities;
 
 pub use common::*;
 pub use get_priv_key::*;
 pub use get_rng::*;
 pub use raw_key_import::*;
 pub use test_action::*;
+pub use test_capabilities::*;

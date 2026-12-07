@@ -61,7 +61,8 @@ mod seed;
 mod self_test;
 mod session;
 /// Test-only DDI commands, reached through the `HsmCustomDispatch` hook.
-#[cfg(any(feature = "tsra_test_hooks", feature = "fips_validation_hooks"))]
+/// `TestCapabilities` is answered in every build; the test actions only
+/// with their features.
 mod test_hooks;
 mod unwrapping_key;
 mod vault;

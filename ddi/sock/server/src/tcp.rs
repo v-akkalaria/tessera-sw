@@ -1117,9 +1117,12 @@ mod tests {
             .build()
             .expect("runtime");
         runtime.block_on(async {
+            // `(src_len, dst_cap) == (0, 0)` is a legitimate request (e.g.
+            // session close/flush has no destination buffer) and is no
+            // longer rejected at the transport layer; only genuinely
+            // malformed combinations are exercised here.
             for (src_len, dst_cap, oob) in [
                 (1, 4096, [0; 3]),
-                (0, 0, [0; 3]),
                 (0, 8193, [0; 3]),
                 (0, 4096, [0x1000, 0, 16]),
             ] {

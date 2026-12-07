@@ -40,14 +40,13 @@ pub struct MborByteArray<const N: usize> {
     len: usize,
 }
 
-/// A custom `Arbitrary` trait implementation that creates an `MborByteArray`
-/// while also checking for errors during creation.
+/// Generates arbitrary bytes with a logical length bounded by the array capacity.
 #[cfg(feature = "array")]
 #[cfg(feature = "fuzzing")]
 impl<'a, const N: usize> arbitrary::Arbitrary<'a> for MborByteArray<N> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let data = <[u8; N]>::arbitrary(u)?;
-        let len = usize::arbitrary(u)?;
+        let len = u.int_in_range(0..=N)?;
         if let Ok(result) = MborByteArray::new(data, len) {
             return Ok(result);
         }

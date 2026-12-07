@@ -15,8 +15,8 @@ cortex-m = { workspace = true }
 tsra_fw_core_crypto_key_derive = { workspace = true }
 tsra_fw_core_crypto_key_masking = { optional = true, workspace = true }
 tsra_fw_core_crypto_x509_builder = { workspace = true }
-tsra_fw_ddi_mbor = { optional = true, workspace = true }
-tsra_fw_ddi_mbor_derive = { optional = true, workspace = true }
+tsra_fw_ddi_mbor = { workspace = true }
+tsra_fw_ddi_mbor_derive = { workspace = true }
 tsra_fw_ddi_mbor_types = { optional = true, workspace = true }
 tsra_fw_hsm_bulk = { workspace = true }
 tsra_fw_hsm_io = { workspace = true }
@@ -83,12 +83,11 @@ semihosting = [
 # production build.
 fips_validation_hooks = [
   "dep:tsra_fw_core_crypto_key_masking",
-  "dep:tsra_fw_ddi_mbor",
-  "dep:tsra_fw_ddi_mbor_derive",
   "dep:tsra_fw_ddi_mbor_types",
   "tsra_fw_uno_drivers_part_store/fips_validation_hooks",
+  "tsra_fw_uno_drivers_rng/fips_validation_hooks",
 ]
-tsra_test_hooks = ["dep:tsra_fw_ddi_mbor", "dep:tsra_fw_ddi_mbor_derive"]
+tsra_test_hooks = []
 
 # Build for the C bulk-crypto fastpath firmware (manticore `fp/qmgr`)
 # instead of the Rust PQC fastpath firmware (`fw/plat/uno/pqc`). The

@@ -8,6 +8,7 @@
 
 pub const HSM_DTCM_BASE: u32 = 0x20000000;
 pub const CORE_RUN_STATUS_OFFSET: u32 = 0x3F800;
+pub const NEGATIVE_SELF_TEST_ID_OFFSET: u32 = 0x3F834;
 pub const DTCM_IO_BUF_OFFSET: u32 = 0x2EC00;
 pub const DTCM_IO_BUF_COUNT: u32 = 33;
 pub const DTCM_IO_BUF_STRIDE: u32 = 0x600;
@@ -29,6 +30,10 @@ tock_registers::register_bitfields! [u32,
     /// 'Liveliness heartbeat. HSM writes 1 periodically; SP reads then zeroes. Zero on next poll = hung.'
     pub CORE_RUN_STATUS [
         ALIVE OFFSET(0) NUMBITS(32) [],
+    ],
+    /// 'Validation-only self-test ID to fail once; 0xFFFFFFFF means none. Admin clears it at boot and writes it at global 0x6063_F834; each core clears only the IDs of the self-tests it runs.'
+    pub NEGATIVE_SELF_TEST_ID [
+        ID OFFSET(0) NUMBITS(32) [],
     ]
 ];
 
@@ -43,6 +48,7 @@ pub mod regs {
             (0x3f400 => pub crashdump_base: [u8; 1024]),
             (0x3f800 => pub core_run_status: crate::RW<u32, super::CORE_RUN_STATUS::Register>),
             (0x3f804 => _reserved2),
+            (0x3f834 => pub negative_self_test_id: crate::RW<u32, super::NEGATIVE_SELF_TEST_ID::Register>),
             (0x3f838 => pub fips_approved: [u8; 65]),
             (0x3f879 => @END),
         }
