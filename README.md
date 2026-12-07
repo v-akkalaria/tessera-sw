@@ -66,11 +66,14 @@ key/IV service policy unchanged. `ToggleFipsApprovedState` (TestAction 14) is
 available only with Uno `fips_validation_hooks`; it changes firmware approval,
 not BK3 provisioning. These indicators are not evidence of FIPS certification.
 
-The MBOR-only `toggle_fips_approval` test requires one disposable Uno EVB with
-`fips_validation_hooks`. It resets test credentials, provisions and mock-seals
-BK3 if fresh, and reuses an existing mock-sealed BK3 on subsequent runs. Do
-not set `TSRA_USE_TPM`. Unsealed BK3 or an unsupported `GetSealedBk3` is reported
-as a skip. Legacy-sealed BK3 cannot satisfy the approval check.
+The MBOR-only `toggle_fips_approval` test requires one disposable Uno EVB. It
+resets test credentials, provisions and mock-seals BK3 if fresh, and reuses an
+existing mock-sealed BK3 on subsequent runs. Do not set `TSRA_USE_TPM`.
+Unsealed BK3 or an unsupported `GetSealedBk3` is reported as a skip.
+Legacy-sealed BK3 cannot satisfy the approval check. `TestCapabilities`
+selects the toggle expectation: images with `fips_validation_hooks` must toggle
+approval, while other images must reject it with `UnsupportedCmd` and leave the
+indicators unchanged.
 
 ```bash
 # SDK root: build the host executable without accessing hardware.
@@ -92,8 +95,22 @@ directions without reprovisioning.
 The TBOR response header for `PartInfo`, `GetCertificate`, and
 `GetCertChainInfo` reflects firmware approval, independently of MBOR BK3
 provisioning. Other TBOR responses, including ML-KEM/ML-DSA and errors,
-do not assert approval. The MBOR test executable does not validate these
-TBOR responses.
+do not assert approval.
+
+The `tbor_toggle_fips_approval` test-hook executable validates these flags
+without BK3 setup. It resets the partition with an NSSR, opens a TBOR CU
+session and sends `ToggleFipsApprovedState` as an MBOR `TestAction` on that
+session. `TestCapabilities` selects the expectation as for the MBOR test. The
+socket simulator is skipped.
+
+```bash
+# SDK root: build the host executable without accessing hardware.
+cargo test --release -p tsra_ddi_mbor_test_hooks --test tbor_toggle_fips_approval --no-run
+
+# Linux EVB host: copy the executable printed by Cargo as ./tbor_toggle_fips_approval.
+TSRA_TEST_ARGS=transport=ioctl ./tbor_toggle_fips_approval \
+  --exact test_tbor_toggle_fips_approved_state --nocapture
+```
 
 Before running any commands below, ensure you have finished the initial setup steps.
 
